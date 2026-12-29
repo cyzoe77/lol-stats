@@ -142,15 +142,6 @@ impl SummonerInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatMe {
-    #[serde(default)]
-    pub availability: String,
-    #[serde(default)]
-    pub status_message: String,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LcuFriend {

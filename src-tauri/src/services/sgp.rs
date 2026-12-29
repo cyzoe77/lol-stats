@@ -47,6 +47,7 @@ impl SgpClient {
             .use_rustls_tls()
             .danger_accept_invalid_certs(true)
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(14))
             .build()
             .map_err(AppError::Http)?;
@@ -91,6 +92,7 @@ impl SgpClient {
         Ok(sgp_ranked_stats_to_ranked_response(ranked))
     }
 
+    // 远端 SGP 批量查询以 JSON 数组传入玩家 ID，只读取资料，不向本机客户端提交操作。
     pub async fn summoners_by_puuids(&self, puuids: &[String]) -> AppResult<Vec<SummonerInfo>> {
         if puuids.is_empty() {
             return Ok(Vec::new());

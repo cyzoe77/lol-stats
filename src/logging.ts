@@ -33,7 +33,7 @@ const TRACKED_COMMANDS = new Set([
 ])
 const QUIET_COMMANDS = new Set([
   "load_lcu_asset", "load_lcu_assets", "load_gameflow_phase", "connection_status",
-  "complete_local_api_request", "get_chat_status", "load_friends",
+  "complete_local_api_request", "load_friends",
 ])
 
 // 普通队列，不参与 Vue 响应式更新；只在有日志时批量发送。

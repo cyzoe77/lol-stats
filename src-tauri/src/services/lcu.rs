@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use reqwest::{header::CONTENT_TYPE, Client, StatusCode};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
 
 use super::error::{AppError, AppResult};
 use super::models::{
-    ChampSelectSession, ChampionSummaryItem, ChatMe, ClientAuth, GameAssetBundle, GameAssetEntry,
+    ChampSelectSession, ChampionSummaryItem, ClientAuth, GameAssetBundle, GameAssetEntry,
     GameflowSession, GiftableFriend, LcuFriend, MatchHistoryResponse, RankedStatsResponse,
     RiotAlias, SummonerInfo,
 };
@@ -29,6 +29,7 @@ fn https_client() -> AppResult<Client> {
         .use_rustls_tls()
         .danger_accept_invalid_certs(true)
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(14))
         .build()
         .map_err(AppError::Http)
@@ -142,45 +143,6 @@ impl LcuClient {
         Ok((bytes, content_type))
     }
 
-    async fn post_empty(&self, path: &str) -> AppResult<()> {
-        let response = self
-            .http
-            .post(format!("{}{}", self.base_url, path))
-            .header("Authorization", &self.auth_header)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(AppError::LcuUnavailable(format!(
-                "{} 返回 {}",
-                path,
-                response.status()
-            )));
-        }
-
-        Ok(())
-    }
-
-    async fn put_json<B: Serialize + ?Sized>(&self, path: &str, body: &B) -> AppResult<()> {
-        let response = self
-            .http
-            .put(format!("{}{}", self.base_url, path))
-            .header("Authorization", &self.auth_header)
-            .json(body)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(AppError::LcuUnavailable(format!(
-                "{} 返回 {}",
-                path,
-                response.status()
-            )));
-        }
-
-        Ok(())
-    }
-
     pub async fn ping(&self) -> AppResult<()> {
         let _: serde_json::Value = self.get_json("/riotclient/auth-token").await?;
         Ok(())
@@ -234,61 +196,12 @@ impl LcuClient {
         self.get_json("/lol-gameflow/v1/gameflow-phase").await
     }
 
-    pub async fn accept_ready_check(&self) -> AppResult<()> {
-        self.post_empty("/lol-matchmaking/v1/ready-check/accept")
-            .await
-    }
-
-    pub async fn dismiss_end_of_game(&self) -> AppResult<()> {
-        self.post_empty("/lol-end-of-game/v1/state/dismiss-stats")
-            .await
-    }
-
-    /// 直接请求客户端交换当前备战席中的英雄。
-    ///
-    /// 客户端 UI 自己会展示交换动画或短暂冷却；这里调用的则是同一项 LCU 操作，
-    /// 服务端仍会对当前阶段和英雄可交换性做最终校验。
-    pub async fn bench_swap(&self, champion_id: u32) -> AppResult<()> {
-        if champion_id == 0 {
-            return Err(AppError::InvalidInput("英雄 ID 不能为空".to_string()));
-        }
-
-        self.post_empty(&format!(
-            "/lol-champ-select/v1/session/bench/swap/{champion_id}"
-        ))
-        .await
-    }
-
-    pub async fn chat_me(&self) -> AppResult<ChatMe> {
-        self.get_json("/lol-chat/v1/me").await
-    }
-
-    pub async fn set_chat_availability(&self, availability: &str) -> AppResult<()> {
-        self.put_json(
-            "/lol-chat/v1/me",
-            &serde_json::json!({ "availability": availability }),
-        )
-        .await
-    }
-
-    pub async fn set_chat_status_message(&self, status_message: &str) -> AppResult<()> {
-        self.put_json(
-            "/lol-chat/v1/me",
-            &serde_json::json!({ "statusMessage": status_message }),
-        )
-        .await
-    }
-
     pub async fn friends(&self) -> AppResult<Vec<LcuFriend>> {
         self.get_json("/lol-chat/v1/friends").await
     }
 
     pub async fn giftable_friends(&self) -> AppResult<Vec<GiftableFriend>> {
         self.get_json("/lol-store/v1/giftablefriends").await
-    }
-
-    pub async fn install_dir(&self) -> AppResult<String> {
-        self.get_json("/data-store/v1/install-dir").await
     }
 
     pub async fn gameflow_session(&self) -> AppResult<Option<GameflowSession>> {
@@ -589,5 +502,57 @@ impl RiotClient {
             .json::<Vec<RiotAlias>>()
             .await
             .map_err(AppError::Http)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{https_client, LcuClient};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    // 仅使用测试进程自己的回环端口，无需真实客户端、账号或登录态。
+    #[tokio::test]
+    async fn history_and_augment_queries_only_send_get_requests() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = LcuClient {
+            http: https_client().unwrap(),
+            base_url: format!("http://{}", server.local_addr().unwrap()),
+            auth_header: "Basic test".into(),
+            ux_pid: 0,
+        };
+        let handler = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in [
+                r#"{"games":{"games":[{"gameId":1234}]}}"#,
+                r#"[{"id":5678,"name":"测试强化"}]"#,
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                requests.push(lines.next().unwrap().unwrap());
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                ).unwrap();
+            }
+            requests
+        });
+        let page = client.match_history("sample", 0, 20).await.unwrap();
+        assert_eq!(page.games.games[0].game_id, 1234);
+        let augments = client.augment_assets().await;
+        assert_eq!(augments[0].id, 5678);
+        assert_eq!(augments[0].name, "测试强化");
+        assert_eq!(handler.join().unwrap(), [
+            "GET /lol-match-history/v1/products/lol/sample/matches?begIndex=0&endIndex=20 HTTP/1.1",
+            "GET /lol-game-data/assets/v1/cherry-augments.json HTTP/1.1",
+        ]);
     }
 }

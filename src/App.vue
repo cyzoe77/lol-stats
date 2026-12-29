@@ -27,13 +27,11 @@ import {
   X,
 } from "lucide-vue-next"
 import {
-  acceptReadyCheck,
   appVersion,
   cancelStatsLoad,
   checkAppUpdate,
   completeLocalApiRequest,
   connectionStatus,
-  getChatStatus,
   loadCurrentRankedStats,
   loadGameflowPhase,
   loadRankedStats,
@@ -49,20 +47,13 @@ import {
   searchPlayerWithProgress,
   searchSummonerCandidates,
   setAramkitProxy,
-  setChatAvailability,
   setHexWinrateCaptureMode,
   setHexWinrateDetectionMode,
   setHexWinrateRecognitionEnabled,
   setHexWinrateRecognitionTextVisible,
   setLocalApiFrontendReady,
-  setQuickBenchSwapEnabled,
   testAramkitConnection,
 } from "./api"
-import {
-  chatStatusLockAvailability,
-  chatStatusLockEnabled,
-  isLockableChatAvailability,
-} from "./chatStatusLock"
 import LiveGamePanel from "./components/LiveGamePanel.vue"
 import MatchOverviewPanel from "./components/MatchOverviewPanel.vue"
 import PlayerRecordTab from "./components/PlayerRecordTab.vue"
@@ -92,7 +83,6 @@ import {
   type LocalApiRequestPayload,
 } from "./localApi"
 import {
-  AUTO_ACCEPT_ENABLED_KEY,
   DARK_MODE_ENABLED_KEY,
   DEFAULT_ARAMKIT_PROXY_ADDRESS,
   isAramkitTimeoutSeconds,
@@ -100,7 +90,6 @@ import {
   type LiveHexWinrateDetectionMode,
   LIVE_HEX_WINRATE_RECOGNITION_ENABLED_KEY,
   LIVE_HEX_WINRATE_RECOGNITION_TEXT_VISIBLE_KEY,
-  QUICK_BENCH_SWAP_ENABLED_KEY,
   readAramkitProxySettings,
   readBooleanSetting,
   readLiveHexWinrateCaptureMode,
@@ -222,19 +211,9 @@ const LOCAL_API_SCAN_STEP = 100
 const LIVE_STATS_DEPTH = 50
 const LIVE_AUTO_REFRESH_MS = 15000
 const GAMEFLOW_WATCH_MS = 1000
-const CHAT_STATUS_LOCK_WATCH_MS = 5000
-const CHAT_STATUS_LOCK_DEBOUNCE_MS = 1200
 const AUTO_LIVE_PHASES = new Set(["GameStart", "InProgress", "Reconnect"])
 const LIVE_DATA_PHASES = new Set([
   "ChampSelect",
-  "GameStart",
-  "InProgress",
-  "Reconnect",
-  "WaitingForStats",
-  "PreEndOfGame",
-  "EndOfGame",
-])
-const CHAT_STATUS_LOCK_PAUSED_PHASES = new Set([
   "GameStart",
   "InProgress",
   "Reconnect",
@@ -249,7 +228,7 @@ const DEFAULT_SHARE_SETTINGS: ShareSettings = {
 }
 const LOCAL_RELEASE_NOTES: Record<string, string[]> = {
   "0.8.3": [
-    "这是 0.8.3 测试版，源码已在 GitHub 开放。",
+    "本地只读版保留战绩查询和海克斯识别，不向游戏客户端发出操作指令。",
     "战绩主数据库最大为 1 GB；接近上限时自动清理最旧缓存，保留较新的战绩。",
     "已有超限数据库会清理并回收空间，减少长期使用产生的缓存占用。",
     "如果遇到 bug，请在反馈帖子中留言。",
@@ -269,7 +248,7 @@ const LOCAL_RELEASE_NOTES: Record<string, string[]> = {
     "数据统计新增数据筛选入口，支持阵营、装备、经济区间、百分比穿透和核心担当分析。",
     "新增海克斯分析，可按英雄和位置筛选同色有效机会、登场率与胜率。",
     "设置新增实时战绩高度，可扩大个人卡片中的小战绩预览区域。",
-    "工具页新增好友管理、快捷工具与海克斯设计功能。",
+    "工具页新增好友管理与海克斯设计功能。",
   ],
   "0.6.1": [
     "提高各定位的伤转满分门槛：输出和法师 1.40、战士类 1.35、前排 1.20。",
@@ -427,13 +406,7 @@ let currentRecentAutoRefreshTimers: number[] = []
 let currentRecentAutoRefreshGeneration = 0
 let currentRecentRequestGeneration = 0
 let gameflowCheckInFlight = false
-let chatStatusLockTimer: number | null = null
-let chatStatusLockDebounceTimer: number | null = null
-let chatStatusLockInFlight = false
 let autoLiveSessionActive = false
-let autoAcceptInFlight = false
-let autoAcceptHandled = false
-let autoAcceptErrorShown = false
 let searchServerTouched = false
 let searchServerInitializedFromClient = false
 let searchRankedRequestKey = ""
@@ -2493,14 +2466,6 @@ function shouldAutoOpenLive(phase?: string | null) {
   return phase ? AUTO_LIVE_PHASES.has(phase) : false
 }
 
-function isChatStatusLockPaused(phase = gameflowPhase.value, availability = "") {
-  return (
-    !phase ||
-    CHAT_STATUS_LOCK_PAUSED_PHASES.has(phase) ||
-    availability.trim().toLocaleLowerCase("en-US") === "spectating"
-  )
-}
-
 function clearCurrentRecentAutoRefreshSchedule() {
   currentRecentAutoRefreshGeneration += 1
   for (const timer of currentRecentAutoRefreshTimers) {
@@ -2545,72 +2510,6 @@ function scheduleCurrentRecentAutoRefreshForPhase(
   if (!phase) clearCurrentRecentAutoRefreshSchedule()
 }
 
-function scheduleChatStatusLockSync(delay = CHAT_STATUS_LOCK_DEBOUNCE_MS) {
-  if (!chatStatusLockEnabled.value || !isLockableChatAvailability(chatStatusLockAvailability.value)) {
-    return
-  }
-  if (chatStatusLockDebounceTimer !== null) {
-    window.clearTimeout(chatStatusLockDebounceTimer)
-  }
-  chatStatusLockDebounceTimer = window.setTimeout(() => {
-    chatStatusLockDebounceTimer = null
-    void syncChatStatusLock()
-  }, delay)
-}
-
-async function syncChatStatusLock() {
-  if (
-    chatStatusLockInFlight ||
-    !chatStatusLockEnabled.value ||
-    !isLockableChatAvailability(chatStatusLockAvailability.value) ||
-    isChatStatusLockPaused()
-  ) {
-    return
-  }
-
-  const preferredAvailability = chatStatusLockAvailability.value
-  chatStatusLockInFlight = true
-  try {
-    const current = await getChatStatus()
-    const currentAvailability = current.availability.trim().toLocaleLowerCase("en-US")
-
-    // 请求期间若进入游戏、关闭锁定或改了预设，放弃本次写入。
-    if (
-      !chatStatusLockEnabled.value ||
-      chatStatusLockAvailability.value !== preferredAvailability ||
-      isChatStatusLockPaused(gameflowPhase.value, currentAvailability)
-    ) {
-      return
-    }
-    if (currentAvailability === preferredAvailability) return
-
-    await setChatAvailability(preferredAvailability)
-  } catch {
-    // 自动同步失败时静默等待下一轮，避免网络波动产生连续通知。
-  } finally {
-    chatStatusLockInFlight = false
-  }
-}
-
-function startChatStatusLockWatcher() {
-  if (chatStatusLockTimer !== null) return
-  chatStatusLockTimer = window.setInterval(() => {
-    void syncChatStatusLock()
-  }, CHAT_STATUS_LOCK_WATCH_MS)
-  scheduleChatStatusLockSync(0)
-}
-
-function stopChatStatusLockWatcher() {
-  if (chatStatusLockTimer !== null) {
-    window.clearInterval(chatStatusLockTimer)
-    chatStatusLockTimer = null
-  }
-  if (chatStatusLockDebounceTimer !== null) {
-    window.clearTimeout(chatStatusLockDebounceTimer)
-    chatStatusLockDebounceTimer = null
-  }
-}
-
 async function checkGameflowForAutoLive() {
   if (gameflowCheckInFlight) return
   gameflowCheckInFlight = true
@@ -2628,10 +2527,8 @@ async function checkGameflowForAutoLive() {
     gameflowPhase.value = phase
     if (phaseChanged) {
       logFrontend("info", "gameflow", `游戏阶段 ${previousPhase || "未连接"} -> ${phase || "未连接"}`)
-      scheduleChatStatusLockSync()
       scheduleCurrentRecentAutoRefreshForPhase(phase, previousPhase)
     }
-    void checkAutoAccept(phase)
     const shouldOpen = shouldAutoOpenLive(phase)
 
     if ((!phase || !LIVE_DATA_PHASES.has(phase)) && !liveGame.value) {
@@ -2653,28 +2550,6 @@ async function checkGameflowForAutoLive() {
   }
 }
 
-async function checkAutoAccept(phase?: string | null) {
-  if (phase !== "ReadyCheck") {
-    autoAcceptHandled = false
-    autoAcceptErrorShown = false
-    return
-  }
-  if (!readBooleanSetting(AUTO_ACCEPT_ENABLED_KEY) || autoAcceptInFlight || autoAcceptHandled) return
-
-  autoAcceptInFlight = true
-  try {
-    await acceptReadyCheck()
-    autoAcceptHandled = true
-  } catch (error) {
-    if (!autoAcceptErrorShown) {
-      autoAcceptErrorShown = true
-      notifyError("自动接受对局失败", error)
-    }
-  } finally {
-    autoAcceptInFlight = false
-  }
-}
-
 function startGameflowWatcher() {
   if (gameflowWatchTimer !== null) return
   void checkGameflowForAutoLive()
@@ -2690,15 +2565,6 @@ function stopGameflowWatcher() {
   }
   clearCurrentRecentAutoRefreshSchedule()
 }
-
-watch([chatStatusLockEnabled, chatStatusLockAvailability], () => {
-  if (!chatStatusLockEnabled.value || !isLockableChatAvailability(chatStatusLockAvailability.value)) {
-    stopChatStatusLockWatcher()
-    return
-  }
-  startChatStatusLockWatcher()
-  scheduleChatStatusLockSync(0)
-})
 
 watch(activePage, (page, previousPage) => {
   logFrontend("debug", "navigation", `页面 ${previousPage} -> ${page}`)
@@ -2737,14 +2603,10 @@ onMounted(async () => {
 
   // 优先启动局内识别，避免更新检查或其他启动请求拖延英雄胜率总表加载。
   void initializeHexWinrateRecognition()
-  void setQuickBenchSwapEnabled(readBooleanSetting(QUICK_BENCH_SWAP_ENABLED_KEY)).catch((error) => {
-    notifyError("快速交换备战英雄初始化失败", error)
-  })
 
   void initializeGlobalBaselineData()
   await initAppVersionAndReleaseNotes()
   startGameflowWatcher()
-  if (chatStatusLockEnabled.value) startChatStatusLockWatcher()
   void checkForAppUpdate()
   drillCachePruneTimer = window.setInterval(pruneHiddenDrillCache, 60_000)
   unlistenProgress = await listen<StatsLoadProgress>("stats-load-progress", (event) => {
@@ -2762,7 +2624,6 @@ onUnmounted(() => {
   unlistenLocalApi?.()
   void setLocalApiFrontendReady(false).catch(() => {})
   stopGameflowWatcher()
-  stopChatStatusLockWatcher()
   stopLiveAutoRefresh()
   if (globalBaselineRetryTimer !== null) {
     window.clearTimeout(globalBaselineRetryTimer)
@@ -2818,7 +2679,7 @@ onUnmounted(() => {
           <Settings :size="18" />
           设置
         </button>
-        <span class="app-version">{{ appCurrentVersion ? `v${appCurrentVersion}` : "版本读取中" }}</span>
+        <span class="app-version" title="客户端只读版">只读版 · {{ appCurrentVersion ? `v${appCurrentVersion}` : "版本读取中" }}</span>
       </div>
     </aside>
 
@@ -3393,7 +3254,7 @@ onUnmounted(() => {
 
         <dl>
           <div>
-            <dt>当前版本</dt>
+            <dt>当前版本（只读版）</dt>
             <dd>{{ updateDialog.currentVersion }}</dd>
           </div>
           <div>
@@ -3403,9 +3264,9 @@ onUnmounted(() => {
         </dl>
 
         <footer>
-          <button class="update-secondary" @click="closeUpdateDialog">稍后</button>
+          <button class="update-secondary" @click="closeUpdateDialog">保留只读版</button>
           <button class="update-copy" @click="copyUpdatePassword">复制密码</button>
-          <button class="update-primary" @click="openUpdateDownload">立即下载</button>
+          <button class="update-primary" @click="openUpdateDownload">下载上游版本</button>
         </footer>
       </section>
     </div>

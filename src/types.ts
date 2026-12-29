@@ -27,11 +27,6 @@ export interface ConnectionStatus {
   message: string
 }
 
-export interface ChatStatus {
-  availability: string
-  statusMessage: string
-}
-
 export interface FriendToolEntry {
   id: string
   puuid: string

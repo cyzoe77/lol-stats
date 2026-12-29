@@ -4,7 +4,6 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sysinfo::System;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
@@ -16,6 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{dxgi, wgc};
+use crate::services::client_discovery::matching_process_ids;
 
 pub(crate) struct CapturedFrame<'a> {
     pub(crate) source: CaptureSource,
@@ -450,13 +450,9 @@ struct WindowSearch {
 }
 
 fn find_game_window() -> Option<HWND> {
-    let system = System::new_all();
-    let game_pids = system
-        .processes()
-        .iter()
-        .filter_map(|(pid, process)| {
-            is_game_process(&process.name().to_string_lossy()).then_some(pid.as_u32())
-        })
+    let game_pids = matching_process_ids(is_game_process)
+        .ok()?
+        .into_iter()
         .collect::<HashSet<_>>();
     if game_pids.is_empty() {
         return None;

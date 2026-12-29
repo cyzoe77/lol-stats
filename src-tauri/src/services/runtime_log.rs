@@ -498,10 +498,6 @@ pub(crate) fn hex_detail(message: impl FnOnce() -> String) {
     tracing::debug!(target: "lol_stats::hex", "{}", message());
 }
 
-pub(crate) fn quick_bench(message: impl AsRef<str>) {
-    tracing::info!(target: "lol_stats::quick_bench", "{}", message.as_ref());
-}
-
 pub(crate) fn write_frontend(entries: Vec<FrontendLogEntry>) -> Result<(), String> {
     if LOGGER.get().is_none() {
         return Err("日志系统尚未初始化".to_string());

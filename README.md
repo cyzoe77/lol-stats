@@ -2,17 +2,14 @@
   <img src="src-tauri/icons/128x128.png" width="96" alt="LOL Stats 图标">
 </p>
 
-<h1 align="center">LOL Stats</h1>
+<h1 align="center">LOL Stats · 客户端只读版</h1>
 
 <p align="center">
-  专注于国服英雄联盟客户端的战绩查询、玩家画像与实时对局分析工具
+  国服英雄联盟战绩查询、实时对局分析与海克斯 OCR 识别
 </p>
 
 <p align="center">
-  当前源码版本：<strong>v0.8.3（测试版）</strong> ·
-  <a href="https://github.com/cridyy/lol-stats/releases">GitHub Releases</a> ·
-  <a href="https://gitee.com/Crescenre/lol-stats/releases">Gitee Releases</a> ·
-  <a href="https://crescendum.lanzout.com/b00rp145sh">蓝奏云下载</a>（密码：<code>djvm</code>）
+  基于 <a href="https://github.com/cridyy/lol-stats/tree/459fad43ef1e754273b6618b70c9152f4910e4c9">cridyy/lol-stats v0.8.3</a> · <a href="#开发运行">从源码构建</a>
 </p>
 
 LOL Stats 使用 Tauri 2、Rust 和 Vue 3 开发，主要解决两件事：
@@ -21,6 +18,12 @@ LOL Stats 使用 Tauri 2、Rust 和 Vue 3 开发，主要解决两件事：
 - 在选人或游戏阶段读取双方玩家近期表现，快速判断玩家风格、能力和组排关系。
 
 > 当前版本只面向 Windows 国服客户端开发和测试，不支持 Riot 直营服。
+
+## 本地只读版
+
+本版本对游戏客户端只执行查询。战绩与海克斯 OCR 仍可使用，助手会保存自己的缓存、日志和设置。若 Windows 不允许查询客户端启动参数，助手会显示未连接。安装上游版本会覆盖这些改动。
+
+Windows 构建使用 `src-tauri/vendor` 中的两份本地依赖。tao 0.35.3 在系统拒绝窗口聚焦时不再模拟 Alt 键。muda 0.19.2 不再将原生菜单编辑命令转换为全局按键。WebView 内的正常键盘操作和剪贴板功能保留。
 
 ## 界面预览
 
@@ -129,10 +132,6 @@ LOL Stats 使用 Tauri 2、Rust 和 Vue 3 开发，主要解决两件事：
 - **由夯到拉**：将英雄拖入“夯、顶级、人上人、NPC、拉完了”五档排行，支持多方案保存、清空和导出图片。
 - **好友**：读取好友列表、在线状态、成为好友时间、近 20 局胜率和上次游戏时间。
 - **好友管理**：支持搜索、收藏、拖动排序、指标排序、状态轮询和战绩本地缓存。
-- **快捷工具**：自动接受对局、锁定游戏内设置、退出结算页面、设置聊天状态和聊天签名。
-  - 快速交换备战英雄默认关闭；开启后接管顶部备战区点击并直接调用客户端交换接口。仅客户端处于前台时生效，切换到其他程序会隐藏点击层并阻止待发送的交换请求。
-  - 聊天状态锁定会将“聊天、在线分组、离开、离线、在线”中的预设状态持久化；大厅和房间内自动纠正，约每 5 秒兜底检查一次。
-  - 游戏中、观战中和结算阶段会自动暂停锁定，避免与客户端的动态状态发生反复抢占；回到大厅或房间后自动恢复。
 
 ### 设置与更新
 
@@ -189,8 +188,7 @@ lol-stats
 │  ├─ rankIcons.ts               # 段位图标映射
 │  ├─ roleClassifier.ts          # 英雄与装备定位判断
 │  ├─ scoring.ts                 # 单局百分制评分与标签
-│  ├─ chatStatusLock.ts          # 聊天状态锁定预设与本地持久化
-│  ├─ toolSettings.ts            # 快捷工具本地设置
+│  ├─ toolSettings.ts            # 显示和识别设置
 │  ├─ types.ts                   # 前端数据类型
 │  ├─ utils.ts                   # 公共格式化与统计函数
 │  ├─ App.vue                    # 主界面、导航、更新与页面状态
@@ -203,7 +201,6 @@ lol-stats
 │     ├─ MatchOverviewPanel.vue  # 单局十人总览
 │     ├─ PlayerRecordTab.vue     # 详细战绩玩家页
 │     ├─ RecordView.vue          # 当前角色 / 查询结果通用视图
-│     ├─ ReservedTools.vue       # 快捷工具
 │     ├─ StatsPanel.vue          # 数据统计与玩家画像
 │     ├─ ToastStack.vue          # 顶部通知
 │     └─ ToolsPanel.vue          # 工具页编排
@@ -218,12 +215,11 @@ lol-stats
 │        ├─ lcu.rs               # LCU / Riot Client 请求封装
 │        ├─ models.rs            # 客户端响应与输出模型
 │        ├─ sgp.rs               # 国服 SGP 深战绩请求
-│        ├─ stats.rs             # 增量战绩、SQLite 缓存与聚合
-│        └─ tools.rs             # 游戏设置锁定等快捷工具
+│        └─ stats.rs             # 增量战绩、SQLite 缓存与聚合
 └─ update.json                   # 应用更新清单与 Release 说明
 ```
 
-## 下载与使用
+## 构建与使用
 
 运行环境：
 
@@ -231,11 +227,7 @@ lol-stats
 - 已安装并登录国服英雄联盟客户端。
 - 系统可正常使用 WebView2；现代 Windows 通常已预装。
 
-从以下页面下载 NSIS 安装包：
-
-- [GitHub Releases](https://github.com/cridyy/lol-stats/releases)
-- [Gitee Releases](https://gitee.com/Crescenre/lol-stats/releases)
-- [蓝奏云](https://crescendum.lanzout.com/b00rp145sh)，密码 `djvm`
+请按[开发运行](#开发运行)和[打包](#打包)中的步骤从本仓库构建。启动后，请确认窗口标题和侧栏显示「只读版」。应用内的上游更新提示指向原项目，安装后会覆盖只读版。
 
 启动顺序建议：
 
@@ -256,7 +248,7 @@ lol-stats
 克隆并安装依赖：
 
 ```pwsh
-git clone https://github.com/cridyy/lol-stats.git
+git clone https://github.com/cyzoe77/lol-stats.git
 cd lol-stats
 npm install
 ```
@@ -340,7 +332,9 @@ src-tauri/target/release/bundle/nsis/lol-stats_<版本号>_x64-setup.exe
 src-tauri/target/release/lol-stats.exe
 ```
 
-## 自动发布 Release
+## 上游发布脚本
+
+以下脚本沿用原项目的发布配置。只读版的本地构建不需要运行这些脚本。发布前请先核对目标仓库与更新清单。
 
 提交代码并同步更新 `package.json`、`Cargo.toml`、`tauri.conf.json` 和 `update.json` 后执行：
 
@@ -504,7 +498,7 @@ GitHub 和 Gitee 都支持标准 Markdown 图片语法：
 
 项目中的评分、评价、标签和玩家画像均为作者设计的娱乐性数据分析结果，不属于 Riot Games 或腾讯游戏的官方评分，也不能替代段位、比赛结果或其他正式水平认定。请勿将这些结果用于骚扰、攻击或贬低其他玩家。
 
-战绩核心功能读取本机客户端提供的 LCU / Riot Client 接口和国服战绩接口。自动接受对局、聊天状态、聊天签名和退出结算等快捷工具只会在用户明确启用或点击后调用本机客户端接口；游戏设置锁定只处理本地设置文件。项目不会注入游戏进程，也不会修改服务器上的对局数据。
+本地只读版仅向 LCU 和 Riot Client 发送 GET 查询。战绩、选人胜率和海克斯 OCR 使用客户端提供的数据与屏幕截图。只读范围为游戏客户端，助手仍会保存自己的设置、缓存和日志。安装上游版本会覆盖本地改动。
 
 英雄联盟名称、商标、英雄形象、装备图标、海克斯强化图标及其他游戏素材的相关权利归 Riot Games、腾讯游戏或对应权利方所有。MIT License 仅适用于本项目自行编写的源代码，不代表对第三方素材进行再授权。
 

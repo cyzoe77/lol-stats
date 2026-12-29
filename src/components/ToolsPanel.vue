@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core"
 import { openUrl } from "@tauri-apps/plugin-opener"
 import { computed, inject, nextTick, onUnmounted, ref, watch } from "vue"
-import { ArrowLeft, ClipboardCopy, Eraser, ExternalLink, Save } from "lucide-vue-next"
+import { ClipboardCopy, Eraser, ExternalLink, Save } from "lucide-vue-next"
 import { copyElementAsPng } from "../imageShare"
 import { notifyKey } from "../notifications"
 import type { ChampionSummaryItem } from "../types"
@@ -10,9 +9,8 @@ import { championName } from "../utils"
 import ChampionAvatar from "./ChampionAvatar.vue"
 import FriendsTool from "./FriendsTool.vue"
 import HextechAugmentDesigner from "./HextechAugmentDesigner.vue"
-import ReservedTools from "./ReservedTools.vue"
 
-type ToolTab = "liveChampion" | "aramkit" | "hextech" | "friends" | "tier" | "reserved"
+type ToolTab = "liveChampion" | "aramkit" | "hextech" | "friends" | "tier"
 type TierId = "hang" | "top" | "elite" | "npc" | "bad"
 
 type TierState = Record<TierId, number[]>
@@ -67,8 +65,6 @@ const saveNameInput = ref(DEFAULT_SAVE_NAME)
 const clearDialogOpen = ref(false)
 const aramkitNoticeOpen = ref(!localStorage.getItem(ARAMKIT_NOTICE_KEY))
 const aramkitDontRemind = ref(false)
-const aramkitFrameRef = ref<HTMLIFrameElement | null>(null)
-const aramkitLiveFrameRef = ref<HTMLIFrameElement | null>(null)
 const aramkitFrameSrc = ref(ARAMKIT_URL)
 const exporting = ref(false)
 const captureRef = ref<HTMLElement | null>(null)
@@ -250,43 +246,6 @@ async function openAramKitInBrowser() {
     notify({
       kind: "error",
       title: "打开浏览器失败",
-      message: error instanceof Error ? error.message : String(error),
-      duration: 7000,
-    })
-  }
-}
-
-function wait(ms: number) {
-  return new Promise<void>((resolve) => window.setTimeout(resolve, ms))
-}
-
-async function goBackAramKitFrame() {
-  const frame = activeTab.value === "liveChampion" ? aramkitLiveFrameRef.value : aramkitFrameRef.value
-  if (!frame) {
-    notify({
-      kind: "info",
-      title: "内嵌页面未就绪",
-      message: "请稍后再试，或在页面内使用 Alt + 左方向键。",
-      duration: 5000,
-    })
-    return
-  }
-
-  try {
-    frame.focus()
-    frame.contentWindow?.focus()
-  } catch {
-    frame.focus()
-  }
-
-  try {
-    await nextTick()
-    await wait(80)
-    await invoke("send_alt_left_shortcut")
-  } catch (error) {
-    notify({
-      kind: "info",
-      title: "后退快捷键发送失败",
       message: error instanceof Error ? error.message : String(error),
       duration: 7000,
     })
@@ -483,7 +442,6 @@ async function exportRankingImage() {
         <button :class="{ active: activeTab === 'hextech' }" @click="activateTab('hextech')">海克斯设计</button>
         <button :class="{ active: activeTab === 'friends' }" @click="activateTab('friends')">好友</button>
         <button :class="{ active: activeTab === 'tier' }" @click="activateTab('tier')">由夯到拉</button>
-        <button :class="{ active: activeTab === 'reserved' }" @click="activateTab('reserved')">快捷工具</button>
       </div>
 
       <label class="ranking-switch" v-show="activeTab === 'tier'">
@@ -514,16 +472,11 @@ async function exportRankingImage() {
           <ExternalLink :size="15" />
           默认浏览器打开
         </button>
-        <button @click="goBackAramKitFrame">
-          <ArrowLeft :size="15" />
-          返回
-        </button>
       </div>
     </header>
 
     <section class="aramkit-tool" v-show="activeTab === 'aramkit'">
       <iframe
-        ref="aramkitFrameRef"
         class="aramkit-frame"
         :src="aramkitFrameSrc"
         title="ARAMKit 第三方页面"
@@ -533,7 +486,6 @@ async function exportRankingImage() {
 
     <section class="aramkit-tool" v-show="activeTab === 'liveChampion' && liveChampionUrl">
       <iframe
-        ref="aramkitLiveFrameRef"
         class="aramkit-frame"
         :src="liveChampionUrl"
         title="ARAMKit 实时英雄页面"
@@ -602,7 +554,6 @@ async function exportRankingImage() {
       @open-friend="emit('openFriend', $event)"
     />
 
-    <ReservedTools v-show="activeTab === 'reserved'" :active="activeTab === 'reserved'" />
 
     <div class="center-overlay" v-if="aramkitNoticeOpen" @click.self="closeAramKitNotice">
       <section class="center-dialog aramkit-notice-dialog">

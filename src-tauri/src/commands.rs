@@ -15,7 +15,7 @@ use crate::services::hex_winrate::{AramkitConnectionTest, AramkitProxySettings};
 use crate::services::lcu::{LcuClient, RiotClient};
 use crate::services::local_api::LocalApiState;
 use crate::services::models::{
-    ChampSelectPlayer, ChampionSummaryItem, ChatMe, ClientAuth, ConnectionStatus, FriendToolEntry,
+    ChampSelectPlayer, ChampionSummaryItem, ClientAuth, ConnectionStatus, FriendToolEntry,
     GameAssetBundle, GameflowPlayer, GameflowSession, LiveGameResponse, LivePlayer, LiveTeam,
     MatchDetailResponse, PlayerEloEstimateResponse, PlayerEloEstimateTaskStatus,
     PlayerStatsResponse, PlayerSummary, RankedQueueEntry, RankedStatsResponse, RecentGame,
@@ -29,9 +29,6 @@ use crate::services::stats::{
     load_match_detail_with_premades as load_match_detail_premades_service, load_player_stats,
     load_player_stats_with_progress, load_transient_player_stats_with_progress, normalize_depth,
     refresh_player_recent_stats,
-};
-use crate::services::tools::{
-    game_settings_locked, set_game_settings_locked as set_settings_locked,
 };
 
 const EMPTY_PUUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -242,83 +239,6 @@ pub fn load_global_baselines() -> Result<GlobalBaselineDataset, String> {
 }
 
 #[tauri::command]
-pub async fn accept_ready_check() -> Result<(), String> {
-    let clients = create_clients().map_err(app_error)?;
-    clients.lcu.accept_ready_check().await.map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn dismiss_end_of_game() -> Result<(), String> {
-    let clients = create_clients().map_err(app_error)?;
-    clients.lcu.dismiss_end_of_game().await.map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn get_game_settings_locked() -> Result<bool, String> {
-    let clients = create_clients().map_err(app_error)?;
-    game_settings_locked(&clients.lcu, &clients.auth)
-        .await
-        .map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn set_game_settings_locked(locked: bool) -> Result<bool, String> {
-    let clients = create_clients().map_err(app_error)?;
-    set_settings_locked(&clients.lcu, &clients.auth, locked)
-        .await
-        .map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn get_chat_status() -> Result<ChatMe, String> {
-    let clients = create_clients().map_err(app_error)?;
-    clients.lcu.chat_me().await.map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn set_chat_availability(availability: String) -> Result<(), String> {
-    const ALLOWED: [&str; 7] = [
-        "chat",
-        "away",
-        "dnd",
-        "offline",
-        "online",
-        "mobile",
-        "spectating",
-    ];
-    let availability = availability.trim().to_ascii_lowercase();
-    if !ALLOWED.contains(&availability.as_str()) {
-        return Err(app_error(AppError::InvalidInput(
-            "不支持的聊天状态".to_string(),
-        )));
-    }
-
-    let clients = create_clients().map_err(app_error)?;
-    clients
-        .lcu
-        .set_chat_availability(&availability)
-        .await
-        .map_err(app_error)
-}
-
-#[tauri::command]
-pub async fn set_chat_status_message(status_message: String) -> Result<(), String> {
-    let status_message = status_message.trim();
-    if status_message.chars().count() > 200 {
-        return Err(app_error(AppError::InvalidInput(
-            "聊天签名不能超过 200 个字符".to_string(),
-        )));
-    }
-
-    let clients = create_clients().map_err(app_error)?;
-    clients
-        .lcu
-        .set_chat_status_message(status_message)
-        .await
-        .map_err(app_error)
-}
-
-#[tauri::command]
 pub async fn load_friends(include_since: Option<bool>) -> Result<Vec<FriendToolEntry>, String> {
     let clients = create_clients().map_err(app_error)?;
     let friends = clients.lcu.friends().await.map_err(app_error)?;
@@ -360,60 +280,6 @@ pub async fn load_friends(include_since: Option<bool>) -> Result<Vec<FriendToolE
             }
         })
         .collect())
-}
-
-#[tauri::command]
-pub fn send_alt_left_shortcut() -> Result<(), String> {
-    send_alt_left_shortcut_impl()
-}
-
-#[cfg(target_os = "windows")]
-fn send_alt_left_shortcut_impl() -> Result<(), String> {
-    use std::mem::size_of;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LEFT, VK_MENU,
-    };
-
-    fn key_input(vk: u16, key_up: bool) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }
-    }
-
-    let mut inputs = [
-        key_input(VK_MENU, false),
-        key_input(VK_LEFT, false),
-        key_input(VK_LEFT, true),
-        key_input(VK_MENU, true),
-    ];
-
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_mut_ptr(),
-            size_of::<INPUT>() as i32,
-        )
-    };
-
-    if sent == inputs.len() as u32 {
-        Ok(())
-    } else {
-        Err(format!("系统只发送了 {sent}/{} 个输入事件", inputs.len()))
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn send_alt_left_shortcut_impl() -> Result<(), String> {
-    Err("当前平台不支持系统级 Alt + 左方向键".to_string())
 }
 
 fn clear_cancelled_request(request_id: &str) {
@@ -772,16 +638,6 @@ pub async fn test_aramkit_connection(
     settings: AramkitProxySettings,
 ) -> Result<AramkitConnectionTest, String> {
     crate::services::hex_winrate::test_aramkit_connection(settings).await
-}
-
-/// 开关顶部备战席英雄的快速交换。
-///
-/// 开启后仅在英雄联盟客户端位于前台、处于选人阶段且用户实际点击顶部备战席英雄时，
-/// 直接调用 LCU 交换接口。关闭后不再轮询选人状态或读取鼠标按键。
-#[tauri::command]
-pub fn set_quick_bench_swap_enabled(enabled: bool) -> Result<(), String> {
-    crate::services::quick_bench_swap::set_enabled(enabled);
-    Ok(())
 }
 
 #[tauri::command]

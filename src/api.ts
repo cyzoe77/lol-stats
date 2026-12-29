@@ -4,7 +4,6 @@ import type {
   AramkitConnectionTest,
   AramkitProxySettings,
   ChampionSummaryItem,
-  ChatStatus,
   ConnectionStatus,
   FriendToolEntry,
   GameAssetBundle,
@@ -17,34 +16,6 @@ import type {
   RankedStatsResponse,
   SummonerSearchCandidate,
 } from "./types"
-
-export function acceptReadyCheck() {
-  return invoke<void>("accept_ready_check")
-}
-
-export function dismissEndOfGame() {
-  return invoke<void>("dismiss_end_of_game")
-}
-
-export function getGameSettingsLocked() {
-  return invoke<boolean>("get_game_settings_locked")
-}
-
-export function setGameSettingsLocked(locked: boolean) {
-  return invoke<boolean>("set_game_settings_locked", { locked })
-}
-
-export function getChatStatus() {
-  return invoke<ChatStatus>("get_chat_status")
-}
-
-export function setChatAvailability(availability: string) {
-  return invoke<void>("set_chat_availability", { availability })
-}
-
-export function setChatStatusMessage(statusMessage: string) {
-  return invoke<void>("set_chat_status_message", { statusMessage })
-}
 
 export function loadFriends(includeSince = true) {
   return invoke<FriendToolEntry[]>("load_friends", { includeSince })
@@ -104,10 +75,6 @@ export function setAramkitProxy(settings: AramkitProxySettings) {
 
 export function testAramkitConnection(settings: AramkitProxySettings) {
   return invoke<AramkitConnectionTest>("test_aramkit_connection", { settings })
-}
-
-export function setQuickBenchSwapEnabled(enabled: boolean) {
-  return invoke<void>("set_quick_bench_swap_enabled", { enabled })
 }
 
 export function loadRankedStats(puuid: string, sgpServerId?: string) {

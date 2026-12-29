@@ -1,56 +1,29 @@
 use regex::Regex;
-use sysinfo::System;
 
 use super::error::{AppError, AppResult};
 use super::models::ClientAuth;
 
 const UX_PROCESS_NAME: &str = "LeagueClientUx.exe";
 
-/// 扫描正在运行的 LeagueClientUx.exe，并解析 LCU/RC 连接参数。
-///
-/// LeagueAkari 使用 `@leagueakari/league-akari-addons` 读取进程命令行。本项目是
-/// Tauri + Rust，因此在 Rust 侧实现同等能力：先尝试 sysinfo 暴露的命令行，
-/// 再通过 Windows 原生 API 读取目标进程的原始 CommandLine。
+/// 仅为匹配的客户端查询启动参数。系统拒绝查询时，按未连接处理。
 pub fn discover_clients() -> AppResult<Vec<ClientAuth>> {
-    let system = System::new_all();
+    let pids = matching_process_ids(|name| name.eq_ignore_ascii_case(UX_PROCESS_NAME))?;
+    if pids.is_empty() {
+        return Err(AppError::ClientNotFound);
+    }
+
     let mut clients = Vec::new();
-    let mut saw_ux = false;
-
-    for (pid, process) in system.processes() {
-        let name = process.name().to_string_lossy();
-        if !name.eq_ignore_ascii_case(UX_PROCESS_NAME) {
-            continue;
-        }
-
-        saw_ux = true;
-        let pid_u32 = pid.as_u32();
-        let from_sysinfo = process
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let command_line = if from_sysinfo.trim().is_empty() {
-            read_process_command_line(pid_u32).unwrap_or_default()
-        } else {
-            from_sysinfo
-        };
-
-        if let Some(auth) = parse_ux_command_line(&command_line, pid_u32) {
-            clients.push(auth);
+    for pid in pids {
+        if let Ok(line) = read_process_command_line(pid) {
+            if let Some(auth) = parse_ux_command_line(&line, pid) {
+                clients.push(auth);
+            }
         }
     }
-
-    if !clients.is_empty() {
-        return Ok(clients);
+    if clients.is_empty() {
+        return Err(AppError::ClientAuthNotFound);
     }
-
-    if saw_ux {
-        Err(AppError::ClientAuthNotFound)
-    } else {
-        Err(AppError::ClientNotFound)
-    }
+    Ok(clients)
 }
 
 /// 返回第一个可用客户端。国服通常只会有一个 League Client 实例。
@@ -101,8 +74,13 @@ pub fn parse_ux_command_line(command_line: &str, fallback_pid: u32) -> Option<Cl
 }
 
 #[cfg(target_os = "windows")]
-fn read_process_command_line(pid: u32) -> AppResult<String> {
-    windows_command_line::read_process_command_line(pid)
+pub(crate) use windows_processes::matching_process_ids;
+#[cfg(target_os = "windows")]
+use windows_processes::read_process_command_line;
+
+#[cfg(not(target_os = "windows"))]
+fn matching_process_ids(_: impl Fn(&str) -> bool) -> AppResult<Vec<u32>> {
+    Err(AppError::Windows("当前仅支持 Windows 客户端".to_string()))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -113,6 +91,18 @@ fn read_process_command_line(_pid: u32) -> AppResult<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_ux_command_line;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn limited_query_can_find_the_test_process() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        let pids = super::matching_process_ids(|item| item.eq_ignore_ascii_case(&name)).unwrap();
+        let pid = std::process::id();
+        assert!(pids.contains(&pid));
+        let line = super::read_process_command_line(pid).unwrap();
+        assert!(line.to_lowercase().contains(&name.to_lowercase()));
+    }
 
     #[test]
     fn keeps_the_ux_window_pid_separate_from_the_lcu_app_pid() {
@@ -129,40 +119,21 @@ mod tests {
 }
 
 #[cfg(target_os = "windows")]
-mod windows_command_line {
+mod windows_processes {
     use std::ffi::c_void;
-    use std::mem::{size_of, MaybeUninit};
+    use std::mem::size_of;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     use crate::services::error::{AppError, AppResult};
 
-    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
     const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60;
-
-    #[repr(C)]
-    struct ProcessBasicInformation {
-        reserved1: *mut c_void,
-        peb_base_address: *mut Peb,
-        reserved2: [*mut c_void; 2],
-        unique_process_id: usize,
-        reserved3: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct Peb {
-        reserved1: [u8; 2],
-        being_debugged: u8,
-        reserved2: [u8; 1],
-        reserved3: [*mut c_void; 2],
-        ldr: *mut c_void,
-        process_parameters: *mut RtlUserProcessParameters,
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -170,14 +141,6 @@ mod windows_command_line {
         length: u16,
         maximum_length: u16,
         buffer: *mut u16,
-    }
-
-    #[repr(C)]
-    struct RtlUserProcessParameters {
-        reserved1: [u8; 16],
-        reserved2: [*mut c_void; 10],
-        image_path_name: UnicodeString,
-        command_line: UnicodeString,
     }
 
     #[link(name = "ntdll")]
@@ -203,26 +166,29 @@ mod windows_command_line {
         }
     }
 
-    /// 读取目标进程命令行。
-    ///
-    /// 国服客户端常见情况下会拒绝 `PROCESS_VM_READ`，因此这里优先使用
-    /// `ProcessCommandLineInformation`。这个调用只需要
-    /// `PROCESS_QUERY_LIMITED_INFORMATION`，和 `rank-analysis` 的做法一致；如果系统
-    /// 或客户端环境不支持，再回退到传统 PEB + `ReadProcessMemory`。
-    pub fn read_process_command_line(pid: u32) -> AppResult<String> {
-        match read_command_line_via_process_info(pid) {
-            Ok(line) if !line.trim().is_empty() => Ok(line),
-            Ok(_) => read_command_line_via_peb(pid),
-            Err(primary_error) => match read_command_line_via_peb(pid) {
-                Ok(line) => Ok(line),
-                Err(fallback_error) => Err(AppError::Windows(format!(
-                    "{primary_error}; PEB 兜底失败：{fallback_error}"
-                ))),
-            },
+    /// 截图和客户端发现只需进程名及 PID。枚举列表时不打开任何目标进程。
+    pub(crate) fn matching_process_ids(matches: impl Fn(&str) -> bool) -> AppResult<Vec<u32>> {
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(AppError::Windows(std::io::Error::last_os_error().to_string()));
         }
+        let snapshot = ProcessHandle(raw);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut pids = Vec::new();
+        let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while found != 0 {
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|&ch| ch == 0).unwrap_or(name.len());
+            if matches(&String::from_utf16_lossy(&name[..len])) {
+                pids.push(entry.th32ProcessID);
+            }
+            found = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        Ok(pids)
     }
 
-    fn read_command_line_via_process_info(pid: u32) -> AppResult<String> {
+    pub(super) fn read_process_command_line(pid: u32) -> AppResult<String> {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
 
         if raw == null_mut() {
@@ -267,33 +233,13 @@ mod windows_command_line {
             }
         }
 
-        if returned == 0 {
+        if returned == 0 || returned as usize > buffer.len() {
             return Err(AppError::Windows(
                 "ProcessCommandLineInformation 返回空缓冲区".to_string(),
             ));
         }
 
-        read_command_line_from_local_buffer(&buffer)
-    }
-
-    fn read_command_line_via_peb(pid: u32) -> AppResult<String> {
-        let raw =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
-
-        if raw == null_mut() {
-            return Err(AppError::Windows(format!(
-                "OpenProcess(PROCESS_VM_READ) 失败，pid={pid}，{}",
-                std::io::Error::last_os_error()
-            )));
-        }
-
-        let handle = ProcessHandle(raw);
-        let pbi = query_process_basic_info(handle.0)?;
-        let peb: Peb = read_struct(handle.0, pbi.peb_base_address as usize)?;
-        let params: RtlUserProcessParameters =
-            read_struct(handle.0, peb.process_parameters as usize)?;
-
-        read_unicode_string(handle.0, params.command_line)
+        read_command_line_from_local_buffer(&buffer[..returned as usize])
     }
 
     fn read_command_line_from_local_buffer(buffer: &[u8]) -> AppResult<String> {
@@ -303,7 +249,7 @@ mod windows_command_line {
             ));
         }
 
-        let unicode = unsafe { *(buffer.as_ptr() as *const UnicodeString) };
+        let unicode = unsafe { buffer.as_ptr().cast::<UnicodeString>().read_unaligned() };
         if unicode.length == 0 || unicode.buffer.is_null() {
             return Ok(String::new());
         }
@@ -319,83 +265,10 @@ mod windows_command_line {
             ));
         }
 
-        let units = unicode.length as usize / 2;
-        let text = unsafe { std::slice::from_raw_parts(unicode.buffer, units) };
-        Ok(String::from_utf16_lossy(text))
-    }
-
-    fn query_process_basic_info(handle: HANDLE) -> AppResult<ProcessBasicInformation> {
-        let mut info = MaybeUninit::<ProcessBasicInformation>::zeroed();
-        let mut returned = 0u32;
-        let status = unsafe {
-            NtQueryInformationProcess(
-                handle,
-                PROCESS_BASIC_INFORMATION_CLASS,
-                info.as_mut_ptr() as *mut c_void,
-                size_of::<ProcessBasicInformation>() as u32,
-                &mut returned,
-            )
-        };
-
-        if status < 0 {
-            return Err(AppError::Windows(format!(
-                "NtQueryInformationProcess 失败，status={status}"
-            )));
-        }
-
-        Ok(unsafe { info.assume_init() })
-    }
-
-    fn read_struct<T>(handle: HANDLE, address: usize) -> AppResult<T> {
-        if address == 0 {
-            return Err(AppError::Windows("目标进程地址为空".to_string()));
-        }
-
-        let mut value = MaybeUninit::<T>::uninit();
-        let mut bytes_read = 0usize;
-        let ok = unsafe {
-            ReadProcessMemory(
-                handle,
-                address as *const c_void,
-                value.as_mut_ptr() as *mut c_void,
-                size_of::<T>(),
-                &mut bytes_read,
-            )
-        };
-
-        if ok == 0 || bytes_read != size_of::<T>() {
-            return Err(AppError::Windows(
-                "ReadProcessMemory 读取结构失败".to_string(),
-            ));
-        }
-
-        Ok(unsafe { value.assume_init() })
-    }
-
-    fn read_unicode_string(handle: HANDLE, unicode: UnicodeString) -> AppResult<String> {
-        if unicode.length == 0 || unicode.buffer.is_null() {
-            return Ok(String::new());
-        }
-
-        let units = unicode.length as usize / 2;
-        let mut buffer = vec![0u16; units];
-        let mut bytes_read = 0usize;
-        let ok = unsafe {
-            ReadProcessMemory(
-                handle,
-                unicode.buffer as *const c_void,
-                buffer.as_mut_ptr() as *mut c_void,
-                unicode.length as usize,
-                &mut bytes_read,
-            )
-        };
-
-        if ok == 0 {
-            return Err(AppError::Windows(
-                "ReadProcessMemory 读取命令行失败".to_string(),
-            ));
-        }
-
-        Ok(String::from_utf16_lossy(&buffer))
+        let text = buffer[text_start - start..text_end - start]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect::<Vec<_>>();
+        Ok(String::from_utf16_lossy(&text))
     }
 }

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::proxy::{self, AramkitClient};
 
 // 英雄总表页包含当前数据版本和 CDN 入口，不依赖任何单英雄路由。
-pub(super) const CONFIG_URL: &str = "https://aramkit.com/zh-CN/champions";
+pub(super) const CONFIG_URL: &str = "https://aramkit.com/zh-TW/champions";
 const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 static DATASET_CACHE: LazyLock<Mutex<Option<DatasetCache>>> = LazyLock::new(|| Mutex::new(None));

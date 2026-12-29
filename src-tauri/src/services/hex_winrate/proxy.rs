@@ -484,6 +484,8 @@ mod tests {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                // Windows 接受的测试连接可能继承非阻塞模式。读取完整请求时使用下方超时。
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();

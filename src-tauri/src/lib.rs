@@ -27,14 +27,10 @@ pub fn run() {
             commands::write_frontend_logs,
             commands::open_log_directory,
             commands::export_diagnostic_logs,
-            commands::accept_ready_check,
             commands::cancel_stats_load,
             commands::check_app_update,
             commands::connection_status,
             commands::copy_png_to_clipboard,
-            commands::dismiss_end_of_game,
-            commands::get_chat_status,
-            commands::get_game_settings_locked,
             commands::load_champions,
             commands::load_current_ranked_stats,
             commands::load_gameflow_phase,
@@ -46,7 +42,6 @@ pub fn run() {
             commands::set_hex_winrate_recognition_text_visible,
             commands::set_aramkit_proxy,
             commands::test_aramkit_connection,
-            commands::set_quick_bench_swap_enabled,
             commands::load_ranked_stats,
             commands::load_lcu_asset,
             commands::load_lcu_assets,
@@ -66,10 +61,6 @@ pub fn run() {
             commands::set_local_api_frontend_ready,
             commands::load_live_game,
             commands::load_friends,
-            commands::set_chat_availability,
-            commands::set_chat_status_message,
-            commands::set_game_settings_locked,
-            commands::send_alt_left_shortcut
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -1,8 +1,5 @@
 import type { AramkitProxySettings } from "./types"
 
-export const AUTO_ACCEPT_ENABLED_KEY = "lol-stats.tools.auto-accept.enabled"
-export const GAME_SETTINGS_LOCKED_KEY = "lol-stats.tools.game-settings.locked"
-export const QUICK_BENCH_SWAP_ENABLED_KEY = "lol-stats.tools.quick-bench-swap.enabled"
 export const DARK_MODE_ENABLED_KEY = "lol-stats.ui.dark-mode.enabled"
 export const LIVE_HEX_WINRATE_RECOGNITION_ENABLED_KEY = "lol-stats.live.hex-winrate-recognition.enabled"
 export const LIVE_HEX_WINRATE_CAPTURE_MODE_KEY = "lol-stats.live.hex-winrate-recognition.capture-mode"
