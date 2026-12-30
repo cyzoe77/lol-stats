@@ -240,7 +240,7 @@ async fn recognition_loop() {
     let mut augment_assets_loaded = false;
     let mut next_augment_assets_retry = Instant::now();
     let mut last_ocr = Instant::now() - OCR_INTERVAL;
-    let mut cards: [TrackedCard; 3] = std::array::from_fn(|_| TrackedCard::default());
+    let mut row = TrackedRow::default();
     let mut last_frame_signature: Option<FrameSignature> = None;
     let mut missed_frames = 0u32;
     let mut capture_available: Option<bool> = None;
@@ -339,7 +339,7 @@ async fn recognition_loop() {
                             runtime_log("当前没有符合条件的海克斯大乱斗 session");
                         }
                         recognizer = None;
-                        cards = std::array::from_fn(|_| TrackedCard::default());
+                        row = TrackedRow::default();
                         last_frame_signature = None;
                         last_ocr = Instant::now() - OCR_INTERVAL;
                         missed_frames = 0;
@@ -401,7 +401,7 @@ async fn recognition_loop() {
                     session_info = None;
                     champ_select_info = None;
                     recognizer = None;
-                    cards = std::array::from_fn(|_| TrackedCard::default());
+                    row = TrackedRow::default();
                     last_frame_signature = None;
                     selection_overlay_key = None;
                     overlay::hide();
@@ -514,7 +514,7 @@ async fn recognition_loop() {
             last_detection_mode = detection_mode;
         }
         if capture_mode_changed || detection_mode_changed {
-            cards = std::array::from_fn(|_| TrackedCard::default());
+            row = TrackedRow::default();
             last_frame_signature = None;
             capture_available = None;
             cards_detected = None;
@@ -542,7 +542,7 @@ async fn recognition_loop() {
                 missed_frames = missed_frames.saturating_add(1);
                 if missed_frames >= HIDDEN_FRAME_LIMIT {
                     overlay::hide();
-                    cards = std::array::from_fn(|_| TrackedCard::default());
+                    row = TrackedRow::default();
                     last_frame_signature = None;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -556,7 +556,7 @@ async fn recognition_loop() {
                 missed_frames = missed_frames.saturating_add(1);
                 if missed_frames >= HIDDEN_FRAME_LIMIT {
                     overlay::hide();
-                    cards = std::array::from_fn(|_| TrackedCard::default());
+                    row = TrackedRow::default();
                     last_frame_signature = None;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -569,7 +569,7 @@ async fn recognition_loop() {
             if last_frame_signature.is_some() {
                 runtime_log("截图来源或客户区尺寸变化，重置海克斯卡片定位缓存");
             }
-            cards = std::array::from_fn(|_| TrackedCard::default());
+            row = TrackedRow::default();
             last_frame_signature = Some(frame_signature);
             cards_detected = None;
             last_ocr = Instant::now() - OCR_INTERVAL;
@@ -577,44 +577,38 @@ async fn recognition_loop() {
             overlay_visible = Some(false);
         }
 
-        // 每帧按所选方案检测布局，不锁定整局位置。检测短暂失败时，已确认
-        // 槽位仍由原有 OCR 连续失败机制退出，避免光效导致全部标签同时闪动。
-        if let Some(detection) =
-            detector::detect_cards(frame.bgra, frame.width, frame.height, detection_mode)
-        {
-            for (slot, card) in cards.iter_mut().enumerate() {
-                card.update_detected_area(
-                    detection.title_rects[slot],
-                    detection.label_centers[slot],
-                );
-            }
-            if cards_detected != Some(true) {
-                let spacing =
-                    (detection.label_centers[2].0 - detection.label_centers[0].0) as f32 / 2.0;
-                let card = detection.card_rects[1];
-                let layout_method = match detection_mode {
-                    DetectionMode::HighPrecision => "按画面高度缩放",
-                    DetectionMode::Compatibility => "深色区域实测定位",
-                };
+        // 每帧重新找牌。没有定位结果时暂停 OCR，避免在旧标题位置读取战场文字。
+        let detection =
+            detector::detect_cards(frame.bgra, frame.width, frame.height, detection_mode);
+        let changed = row.update(detection.as_ref());
+        if changed {
+            last_ocr = Instant::now() - OCR_INTERVAL;
+            overlay::hide();
+            overlay_visible = Some(false);
+        }
+        if let Some(detection) = &detection {
+            if changed || cards_detected != Some(true) {
+                let spacing = detection.label_centers[1].0 - detection.label_centers[0].0;
+                let card = detection.card_rects[0];
                 runtime_log(format!(
-                    "三张海克斯卡片定位成功：{}，{layout_method}，间距={spacing:.1}px，卡片区域={}x{}",
+                    "{} 张海克斯卡片定位成功：{}，间距={spacing}px，卡片区域={}x{}",
+                    row.cards.len(),
                     detection_mode.label(),
                     card.width(),
                     card.height(),
                 ));
                 cards_detected = Some(true);
             }
-        } else if cards_detected != Some(false) {
-            runtime_log(format!(
-                "三卡检测未命中（截图正常）：{}",
-                detection_mode.label()
-            ));
-            cards_detected = Some(false);
+        } else {
+            if cards_detected != Some(false) {
+                runtime_log(format!("未检测到海克斯选牌：{}", detection_mode.label()));
+                cards_detected = Some(false);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
         }
 
-        if last_ocr.elapsed() >= OCR_INTERVAL
-            && cards.iter().any(|card| card.default_title_rect.is_some())
-        {
+        if last_ocr.elapsed() >= OCR_INTERVAL {
             if recognizer.is_none() {
                 match ocr::PpOcrRec::from_embedded_model() {
                     Ok(value) => recognizer = Some(value),
@@ -631,7 +625,7 @@ async fn recognition_loop() {
             };
             let stats = active.stats.as_ref().expect("已检查 AramKit 数据存在");
 
-            for (slot, card) in cards.iter_mut().enumerate() {
+            for (slot, card) in row.cards.iter_mut().enumerate() {
                 let Some(default_title_rect) = card.default_title_rect else {
                     continue;
                 };
@@ -672,7 +666,7 @@ async fn recognition_loop() {
                         }
                         if card.record_invalid_result() {
                             runtime_log(format!(
-                                "OCR slot={} 连续失败，重新等待三卡定位",
+                                "OCR slot={} 连续失败，重新等待选牌定位",
                                 slot + 1
                             ));
                         }
@@ -688,7 +682,7 @@ async fn recognition_loop() {
                     if card.record_invalid_result() {
                         runtime_log_detail(|| {
                             format!(
-                                "OCR slot={} 未匹配海克斯，连续失败后重新等待三卡定位：{}",
+                                "OCR slot={} 未匹配海克斯，连续失败后重新等待选牌定位：{}",
                                 slot + 1,
                                 text
                             )
@@ -706,7 +700,8 @@ async fn recognition_loop() {
 
             last_ocr = Instant::now();
             let show_recognition_text = CONTROLLER.recognition_text_visible.load(Ordering::SeqCst);
-            let labels = cards
+            let labels = row
+                .cards
                 .iter()
                 .filter_map(|card| card.overlay_label(show_recognition_text))
                 .collect::<Vec<_>>();
@@ -1205,7 +1200,7 @@ fn tighten_title_rect(
             let green = bgra[index + 1] as u16;
             let red = bgra[index + 2] as u16;
             // 白色/浅金色文字的亮度远高于深色标题背景。使用整数亮度计算，避免每帧
-            // 三张卡 OCR 前再引入浮点和额外分配。
+            // 多张卡 OCR 前再引入浮点和额外分配。
             let luma = (red * 54 + green * 183 + blue * 19) >> 8;
             if luma < 128 {
                 continue;
@@ -1293,6 +1288,50 @@ fn format_ocr_confirmation(
         "OCR slot={slot} 已确认：识别原文={ocr_text:?} 匹配ID={} 统计=[{data_status}] 显示={:?}",
         resolution.augment_id, resolution.text
     )
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct TrackedRow {
+    cards: Vec<TrackedCard>,
+    missing_frames: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl TrackedRow {
+    // 返回 true 时旧标签已失效。短暂光效保留确认状态，选牌结束后不跨轮复用。
+    fn update(&mut self, detection: Option<&detector::CardDetection>) -> bool {
+        let Some(detection) = detection else {
+            self.missing_frames = self.missing_frames.saturating_add(1);
+            if !self.cards.is_empty() && self.missing_frames >= HIDDEN_FRAME_LIMIT {
+                self.cards.clear();
+                return true;
+            }
+            return false;
+        };
+
+        self.missing_frames = 0;
+        let count = detection.title_rects.len();
+        let changed = self.cards.len() != count
+            || self
+                .cards
+                .iter()
+                .zip(&detection.title_rects)
+                .any(|(card, rect)| {
+                    card.default_title_rect.is_some_and(|old| {
+                        (rect.left - old.left).abs() > old.width() / 4
+                            || (rect.top - old.top).abs() > old.height() / 2
+                    })
+                });
+        if changed {
+            self.cards.clear();
+            self.cards.resize_with(count, TrackedCard::default);
+        }
+        for (slot, card) in self.cards.iter_mut().enumerate() {
+            card.update_detected_area(detection.title_rects[slot], detection.label_centers[slot]);
+        }
+        changed
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1498,6 +1537,14 @@ impl AugmentNameIndex {
             index.add_alias(&entry.english_name, &name);
             index.add_alias(&asset_key(&entry.file), &name);
         }
+        // 国服 16.21–16.23 新增选项和四选一中使用的旧卡。独立于设计器的图标清单，
+        // 在客户端清单暂不可用时也能解析；加载 LCU 后仍优先使用当前 ID。
+        let supplemental = include_str!("../../../resources/ocr/augment-names.zh-CN.json");
+        for (id, name) in serde_json::from_str::<HashMap<u32, String>>(supplemental)
+            .expect("内置海克斯词表应为 ID 到名称的映射")
+        {
+            index.add_current_name_id(&normalize_name(&name), id);
+        }
         index
     }
 
@@ -1560,9 +1607,8 @@ impl AugmentNameIndex {
             return None;
         }
         if let Some(ids) = self.by_name.get(&normalized) {
-            if let Some(id) = ids.iter().copied().find(|id| available.contains_key(id)) {
-                return Some(id);
-            }
+            // 标题已精确命中但该英雄无样本时，不借用相似卡牌的收益率。
+            return ids.iter().copied().find(|id| available.contains_key(id));
         }
 
         // OCR 偶发一个字符误识时，只有高相似度且唯一最佳时才启用兜底，避免错标收益率。
@@ -1633,7 +1679,7 @@ fn asset_key(value: &str) -> String {
 }
 
 fn normalize_name(value: &str) -> String {
-    value
+    let normalized: String = value
         .chars()
         .filter_map(|character| {
             let character = match character {
@@ -1641,13 +1687,20 @@ fn normalize_name(value: &str) -> String {
                 '\u{FF01}'..='\u{FF5E}' => char::from_u32(character as u32 - 0xfee0)?,
                 other => other,
             };
-            if character.is_whitespace() || matches!(character, '·' | '・' | '-' | '_') {
+            if character.is_whitespace() || matches!(character, '·' | '・' | '-' | '_' | ':') {
                 None
             } else {
                 Some(character.to_ascii_uppercase())
             }
         })
-        .collect()
+        .collect();
+    // 同一强化在选牌画面和国服资源清单中的译名可能不同。
+    match normalized.as_str() {
+        "升级闪耀剑" => "升级耀光".to_string(),
+        "轰鸣与低音" => "鼓声暴起低音轰鸣".to_string(),
+        "黎明使者的决意" | "黎明使者的決意" => "黎明使者的坚决".to_string(),
+        _ => normalized,
+    }
 }
 
 fn similarity(left: &str, right: &str) -> f32 {
@@ -1715,6 +1768,102 @@ mod tests {
         let mut available = HashMap::new();
         available.insert(1022, 0.57);
         assert_eq!(index.find_id("灵巧", &available), Some(1022));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn four_titles_resolve_independently_in_screen_order() {
+        let index = super::AugmentNameIndex::load();
+        let stats = super::aramkit::ChampionAugmentStats {
+            base_win_rate: 0.5,
+            augment_win_rates: HashMap::from([
+                (1996, 0.51),
+                (3078, 0.46),
+                (3132, 0.52),
+                (1020, 0.53),
+            ]),
+        };
+        for (title, id, delta) in [
+            ("升级 闪耀剑", 1996, "+1.0%"),
+            ("轰鸣与低音", 3078, "-4.0%"),
+            ("王冠之重", 3132, "+2.0%"),
+            ("黎明使者的决意", 1020, "+3.0%"),
+        ] {
+            let result = resolve_augment(&index, title, &stats).unwrap();
+            assert_eq!(result.augment_id, id);
+            assert_eq!(result.text, delta);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn exact_title_without_statistics_never_borrows_a_similar_cards_rate() {
+        let mut index = super::AugmentNameIndex::load();
+        index.add_name_id("升级耀光剑", 9999);
+        let stats = super::aramkit::ChampionAugmentStats {
+            base_win_rate: 0.5,
+            augment_win_rates: HashMap::from([(9999, 0.6)]),
+        };
+        let result = resolve_augment(&index, "升级：耀光", &stats).unwrap();
+        assert_eq!(result.augment_id, 1996);
+        assert_eq!(result.text, "选取率过低");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn changing_count_or_reopening_an_offer_invalidates_old_labels() {
+        use super::detector::{CardDetection, Rect};
+        let layout = |count: usize, y: i32| CardDetection {
+            card_rects: vec![Rect::default(); count],
+            title_rects: vec![
+                Rect {
+                    left: 20,
+                    top: y,
+                    right: 180,
+                    bottom: y + 32
+                };
+                count
+            ],
+            label_centers: (0..count)
+                .map(|i| (100 + i as i32 * 230, y + 160))
+                .collect(),
+        };
+        let mut row = super::TrackedRow::default();
+        let result = CardResolution {
+            augment_id: 3132,
+            text: "+2.0%".to_string(),
+            tone: super::overlay::OverlayLabelTone::Positive,
+        };
+        for (count, y) in [(3, 240), (4, 240), (3, 240), (3, 285)] {
+            assert!(row.update(Some(&layout(count, y))));
+            assert_eq!(row.cards.len(), count);
+            assert!(row
+                .cards
+                .iter()
+                .all(|card| card.overlay_label(true).is_none()));
+            for card in &mut row.cards {
+                card.accept_resolution(result.clone(), "王冠之重");
+            }
+            assert!(!row.update(None));
+            assert!(!row.update(Some(&layout(count, y + 1))));
+            assert_eq!(
+                row.cards
+                    .iter()
+                    .filter_map(|card| card.overlay_label(true))
+                    .count(),
+                count
+            );
+        }
+        for _ in 1..super::HIDDEN_FRAME_LIMIT {
+            assert!(!row.update(None));
+        }
+        assert!(row.update(None));
+        assert!(row.cards.is_empty());
+        assert!(row.update(Some(&layout(3, 285))));
+        assert!(row
+            .cards
+            .iter()
+            .all(|card| card.overlay_label(true).is_none()));
     }
 
     #[cfg(target_os = "windows")]

@@ -27,7 +27,8 @@ const CARD_TOP: f32 = 192.0;
 const TITLE_INSET_X: f32 = 38.0;
 const TITLE_TOP: f32 = 424.0;
 const TITLE_BOTTOM: f32 = 462.0;
-const LABEL_CENTER_Y: f32 = 580.0;
+// 留出多行说明和可选的识别名称，收益率位于卡片下方的空白处。
+const LABEL_CENTER_Y: f32 = 640.0;
 // 兼容方案保留旧版的深色区域搜索、实测间距和内容框比例。
 const COMPATIBLE_CENTER_SEARCH_HALF_WIDTH: f32 = 0.10;
 const COMPATIBLE_SPACING_MIN_RATIO: f32 = 0.14;
@@ -63,11 +64,11 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CardDetection {
-    pub(crate) card_rects: [Rect; 3],
-    pub(crate) title_rects: [Rect; 3],
-    pub(crate) label_centers: [(i32, i32); 3],
+    pub(crate) card_rects: Vec<Rect>,
+    pub(crate) title_rects: Vec<Rect>,
+    pub(crate) label_centers: Vec<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +87,7 @@ impl DarkRun {
     }
 }
 
-/// 高精度方案按画面高度缩放，兼容方案从深色区域实测布局，两者不自动回退。
+/// 先从画面确定选牌数量和标题行。普通三选一在光效遮挡时仍走原方案。
 pub(crate) fn detect_cards(
     bgra: &[u8],
     width: i32,
@@ -95,6 +96,10 @@ pub(crate) fn detect_cards(
 ) -> Option<CardDetection> {
     if width < 960 || height < 540 || bgra.len() < width as usize * height as usize * 4 {
         return None;
+    }
+
+    if let Some(layout) = detect_measured_row(bgra, width, height, mode) {
+        return Some(layout);
     }
 
     let scan_top = (height as f32 * CENTER_SCAN_Y_START).round() as i32;
@@ -115,6 +120,129 @@ pub(crate) fn detect_cards(
     }
 }
 
+// 烬的四选一中间是空隙。额外选牌也可能整体移动或缩放。仅在卡片底色、
+// 等间距和多张标题互相印证时使用实测位置，不依赖英雄等级或上一轮选牌。
+fn detect_measured_row(
+    bgra: &[u8],
+    width: i32,
+    height: i32,
+    mode: DetectionMode,
+) -> Option<CardDetection> {
+    // 稀疏采样跨过描述区，避免依赖某一条底边、刷新按钮或被高亮的单张牌。
+    let mut dark = vec![false; width as usize];
+    for (x, column) in dark.iter_mut().enumerate() {
+        let mut matches = 0;
+        let mut core = 0;
+        for i in 0..17 {
+            let y = height * (450 + i * 9) / 1000;
+            let rgb = pixel(bgra, width, x as i32, y);
+            matches += i32::from(is_tolerant_dark(rgb, mode));
+            core += i32::from(is_core_dark(rgb));
+        }
+        *column = matches >= 8 && (mode == DetectionMode::Compatibility || core >= 2);
+    }
+    close_short_gaps(&mut dark, (height / 180).max(3) as usize);
+    let runs = contiguous_runs(&dark, height / 10, height * 37 / 100);
+    let mid = width as f32 / 2.0;
+    for count in [4, 3] {
+        let half_span = (count - 1) as f32 / 2.0;
+        // 两张外侧牌可互相校准；其中一张被悬停光效盖住时，另一张仍可作锚点。
+        for anchor in &runs {
+            let pitch = (anchor.center() - mid).abs() / half_span;
+            if !(0.22..=0.41).contains(&(pitch / height as f32)) {
+                continue;
+            }
+            let mut visible = 0;
+            let mut first = None;
+            let mut last = None;
+            for slot in 0..count {
+                let expected = mid + (slot as f32 - half_span) * pitch;
+                if let Some(run) = runs.iter().find(|run| {
+                    (run.center() - expected).abs() <= pitch * 0.085
+                        && (0.35..=0.98).contains(&(run.width() as f32 / pitch))
+                }) {
+                    first.get_or_insert((slot, run.center()));
+                    last = Some((slot, run.center()));
+                    visible += 1;
+                } else if count == 3 && slot == 1 {
+                    break;
+                }
+            }
+            if visible < count - 1 {
+                continue;
+            }
+            let ((lo, left), (hi, right)) = first.zip(last)?;
+            let spacing = (right - left) / (hi - lo) as f32;
+            let max_spacing = (width - 1) as f32 / (2.0 * half_span + CARD_WIDTH / CARD_SPACING);
+            if spacing > max_spacing * 1.02 {
+                continue;
+            }
+            let spacing = spacing.min(max_spacing);
+            // 边缘发光会使深色区域偏移数像素。用整行中线消除该误差。
+            let start = mid - half_span * spacing;
+            let centers: Vec<_> = (0..count).map(|i| start + i as f32 * spacing).collect();
+            let scale = spacing / CARD_SPACING;
+
+            let title_y = shared_title_y(bgra, width, height, &centers, spacing);
+            let reference_y = (TITLE_TOP + TITLE_BOTTOM) * 0.5;
+            let measured_y = match title_y {
+                Some(y) => y,
+                // 四个深色槽位都清晰、标题仍在淡入时，先预定位，仍须 OCR 确认才显示。
+                None if count == 4 && visible == 4 => {
+                    reference_y * height as f32 / REFERENCE_HEIGHT
+                }
+                None => continue,
+            };
+            let shift = (measured_y - reference_y * scale).round() as i32;
+            if let Some(row) = scaled_row(width, height, &centers, scale, shift) {
+                return Some(row);
+            }
+        }
+    }
+    None
+}
+
+fn shared_title_y(
+    bgra: &[u8],
+    width: i32,
+    height: i32,
+    centers: &[f32],
+    spacing: f32,
+) -> Option<f32> {
+    let top = height * 31 / 100;
+    let bottom = height * 52 / 100;
+    let half_width = (spacing * 0.33) as i32;
+    let mut rows = Vec::with_capacity((bottom - top) as usize);
+    for y in top..bottom {
+        let mut votes = 0;
+        for &center in centers {
+            let x = center.round() as i32;
+            let bright = (x - half_width..x + half_width)
+                .filter(|&x| luma(pixel(bgra, width, x, y)) >= 155.0)
+                .count() as f32;
+            // 排除稀疏噪点、标签底色和贯穿全卡的亮线。
+            if bright >= (spacing * 0.01).max(2.0) && bright < spacing * 0.46 {
+                votes += 1;
+            }
+        }
+        rows.push(votes >= 2);
+    }
+    close_short_gaps(&mut rows, 1);
+    let expected_y = height as f32 * (TITLE_TOP + TITLE_BOTTOM) / (2.0 * REFERENCE_HEIGHT);
+    contiguous_runs(
+        &rows,
+        (spacing * 0.038).ceil() as i32,
+        (spacing * 0.080).round() as i32,
+    )
+    .into_iter()
+    .min_by_key(|run| {
+        let distance = (top as f32 + run.center() - expected_y).abs();
+        let size_error = (run.width() as f32 - spacing * 0.052).abs();
+        (distance + size_error * 6.0).round() as i32
+    })
+    .map(|run| top as f32 + run.center())
+}
+
 fn detect_height_scaled_cards(
     bgra: &[u8],
     width: i32,
@@ -124,10 +252,8 @@ fn detect_height_scaled_cards(
     let mode = DetectionMode::HighPrecision;
     let scale = height as f32 / REFERENCE_HEIGHT;
     let card_width = (CARD_WIDTH * scale).round() as i32;
-    let card_height = (CARD_HEIGHT * scale).round() as i32;
     let spacing = CARD_SPACING * scale;
-    let card_top = (CARD_TOP * scale).round() as i32;
-    let runs = candidate_dark_runs(
+    let runs = contiguous_runs(
         dark_columns,
         (card_width as f32 * 0.25).round() as i32,
         (card_width as f32 * 1.10).round() as i32,
@@ -150,10 +276,23 @@ fn detect_height_scaled_cards(
         return None;
     }
 
-    let mut card_rects = [Rect::default(); 3];
-    let mut title_rects = [Rect::default(); 3];
-    let mut label_centers = [(0, 0); 3];
-    for (slot, center_x) in card_centers.into_iter().enumerate() {
+    scaled_row(width, height, &card_centers, scale, 0)
+}
+
+fn scaled_row(
+    width: i32,
+    height: i32,
+    card_centers: &[f32],
+    scale: f32,
+    offset_y: i32,
+) -> Option<CardDetection> {
+    let card_width = (CARD_WIDTH * scale).round() as i32;
+    let card_height = (CARD_HEIGHT * scale).round() as i32;
+    let card_top = (CARD_TOP * scale).round() as i32 + offset_y;
+    let mut card_rects = Vec::with_capacity(card_centers.len());
+    let mut title_rects = Vec::with_capacity(card_centers.len());
+    let mut label_centers = Vec::with_capacity(card_centers.len());
+    for &center_x in card_centers {
         let center_x = center_x.round() as i32;
         let card_left = center_x - card_width / 2;
         let card = Rect {
@@ -169,18 +308,18 @@ fn detect_height_scaled_cards(
 
         let title = Rect {
             left: card.left + (TITLE_INSET_X * scale).round() as i32,
-            top: (TITLE_TOP * scale).round() as i32,
+            top: (TITLE_TOP * scale).round() as i32 + offset_y,
             right: card.right - (TITLE_INSET_X * scale).round() as i32,
-            bottom: (TITLE_BOTTOM * scale).round() as i32,
+            bottom: (TITLE_BOTTOM * scale).round() as i32 + offset_y,
         }
         .clip(width, height);
         if title.width() < 12 || title.height() < 8 {
             return None;
         }
 
-        card_rects[slot] = card;
-        title_rects[slot] = title;
-        label_centers[slot] = (center_x, (LABEL_CENTER_Y * scale).round() as i32);
+        card_rects.push(card);
+        title_rects.push(title);
+        label_centers.push((center_x, (LABEL_CENTER_Y * scale).round() as i32 + offset_y));
     }
 
     Some(CardDetection {
@@ -196,7 +335,7 @@ fn detect_dark_region_cards(
     height: i32,
     dark_columns: &[bool],
 ) -> Option<CardDetection> {
-    let runs = candidate_dark_runs(
+    let runs = contiguous_runs(
         dark_columns,
         (width as f32 * 0.045).round() as i32,
         (width as f32 * 0.20).round() as i32,
@@ -209,6 +348,10 @@ fn detect_dark_region_cards(
     )?;
     let card_centers = measure_card_centers(&runs, center, bgra, width, height)?;
     let average_spacing = (card_centers[2] - card_centers[0]) / 2.0;
+    // 四选一的两个内侧槽位都可能落入旧版的宽松中心搜索区。
+    if (center.center() - width as f32 / 2.0).abs() > average_spacing * 0.25 {
+        return None;
+    }
     let card_width = (average_spacing * COMPATIBLE_CONTENT_WIDTH_TO_SPACING).round() as i32;
     let card_height = (card_width as f32 * COMPATIBLE_HEIGHT_TO_WIDTH).round() as i32;
     if card_width < width / 12 || card_height <= card_width {
@@ -222,10 +365,10 @@ fn detect_dark_region_cards(
         return None;
     }
 
-    let mut card_rects = [Rect::default(); 3];
-    let mut title_rects = [Rect::default(); 3];
-    let mut label_centers = [(0, 0); 3];
-    for (slot, center_x) in card_centers.into_iter().enumerate() {
+    let mut card_rects = Vec::with_capacity(card_centers.len());
+    let mut title_rects = Vec::with_capacity(card_centers.len());
+    let mut label_centers = Vec::with_capacity(card_centers.len());
+    for center_x in card_centers {
         let center_x = center_x.round() as i32;
         let card = Rect {
             left: center_x - card_width / 2,
@@ -249,12 +392,12 @@ fn detect_dark_region_cards(
             return None;
         }
 
-        card_rects[slot] = card;
-        title_rects[slot] = title;
-        label_centers[slot] = (
+        card_rects.push(card);
+        title_rects.push(title);
+        label_centers.push((
             center_x,
-            card.top + (card.height() as f32 * 0.735).round() as i32,
-        );
+            card.top + (card.height() as f32 * 0.84).round() as i32,
+        ));
     }
 
     Some(CardDetection {
@@ -442,7 +585,7 @@ fn close_short_gaps(values: &mut [bool], maximum_gap: usize) {
     }
 }
 
-fn candidate_dark_runs(columns: &[bool], minimum_width: i32, maximum_width: i32) -> Vec<DarkRun> {
+fn contiguous_runs(columns: &[bool], minimum_width: i32, maximum_width: i32) -> Vec<DarkRun> {
     let mut result = Vec::new();
     let mut index = 0usize;
 
@@ -785,6 +928,96 @@ mod tests {
     }
 
     #[test]
+    fn four_choices_use_the_gap_at_the_center_even_with_one_highlighted_card() {
+        for (width, height, pitch, y) in [
+            (1268, 949, 325, 388),
+            (1920, 1080, 368, 443),
+            (1280, 720, 224, 301),
+        ] {
+            for highlight in [None, Some(0), Some(1), Some(3)] {
+                let pixels = offer(width, height, 4, pitch, y, highlight);
+                for mode in MODES {
+                    let row = detect_cards(&pixels, width, height, mode).expect("four choices");
+                    assert_eq!(row.title_rects.len(), 4);
+                    for (slot, &(x, label_y)) in row.label_centers.iter().enumerate() {
+                        let expected_x = width / 2 + (2 * slot as i32 - 3) * pitch / 2;
+                        assert!((x - expected_x).abs() <= 2);
+                        let title = row.title_rects[slot];
+                        assert!((title.top + title.bottom - 2 * y).abs() <= 3);
+                        assert!(label_y > y + pitch / 2 && label_y < row.card_rects[slot].bottom);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bonus_choices_can_move_vertically_and_change_size_without_reroll_buttons() {
+        for (width, height, pitch, y) in [
+            (1280, 720, 206, 262),
+            (1920, 1080, 368, 492),
+            (3440, 1440, 466, 663),
+        ] {
+            let pixels = offer(width, height, 3, pitch, y, None);
+            for mode in MODES {
+                let row = detect_cards(&pixels, width, height, mode).expect("bonus choices");
+                assert_eq!(row.title_rects.len(), 3);
+                for (slot, title) in row.title_rects.iter().enumerate() {
+                    assert_eq!(
+                        row.label_centers[slot].0,
+                        width / 2 + (slot as i32 - 1) * pitch
+                    );
+                    assert!((title.top + title.bottom - 2 * y).abs() <= 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_inner_cards_cannot_confirm_four_or_trigger_off_center_three() {
+        let pixels = offer(1920, 1080, 2, 368, 443, None);
+        for mode in MODES {
+            assert!(detect_cards(&pixels, 1920, 1080, mode).is_none());
+        }
+    }
+
+    // 仅模拟底色、发光遮挡、标题笔画和说明行，不依赖游戏资源或用户截图。
+    fn offer(
+        width: i32,
+        height: i32,
+        count: i32,
+        pitch: i32,
+        y: i32,
+        highlight: Option<i32>,
+    ) -> Vec<u8> {
+        let mut pixels = vec![85u8; (width * height * 4) as usize];
+        for slot in 0..count {
+            let cx = width / 2 + (2 * slot + 1 - count) * pitch / 2;
+            let half = pitch * 37 / 100;
+            let color = if highlight == Some(slot) {
+                [150, 140, 90, 255]
+            } else {
+                [19, 16, 3, 255]
+            };
+            for row in y - pitch / 2..y + pitch * 2 / 3 {
+                for x in cx - half..cx + half {
+                    let i = ((row * width + x) * 4) as usize;
+                    let title =
+                        (row - y).abs() <= pitch / 40 && (cx - x).abs() < pitch / 7 && x % 4 < 2;
+                    let description = (row - y - pitch / 5).abs() < pitch / 60 && x % 3 == 0;
+                    let pixel = if title || description {
+                        [224, 238, 246, 255]
+                    } else {
+                        color
+                    };
+                    pixels[i..i + 4].copy_from_slice(&pixel);
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
     fn uniform_backgrounds_are_not_card_layouts() {
         for shade in [0, 20, 80, 255] {
             let bgra = vec![shade; 1000 * 600 * 4];
@@ -818,6 +1051,36 @@ mod tests {
             let detection = detect_cards(&bgra, width as i32, height as i32, mode)
                 .unwrap_or_else(|| panic!("{mode:?} failed to detect the supplied screenshot"));
             eprintln!("{mode:?}: {detection:?}");
+            if let Ok(expected) = std::env::var("HEX_WINRATE_TEST_TITLES") {
+                use super::super::{
+                    crop_bgra_to_rgb, ocr::PpOcrRec, tighten_title_rect, AUGMENT_NAMES,
+                };
+                let ocr = PpOcrRec::from_embedded_model().expect("load OCR model");
+                let expected: Vec<_> = expected.split('|').collect();
+                assert_eq!(detection.title_rects.len(), expected.len());
+                let mut actual = Vec::new();
+                for rect in detection.title_rects {
+                    let crop = tighten_title_rect(&bgra, width as i32, height as i32, rect)
+                        .unwrap_or(rect);
+                    let rgb = crop_bgra_to_rgb(&bgra, width as i32, height as i32, crop);
+                    let text = ocr.recognize_rgb(&rgb).expect("recognize title");
+                    eprintln!(
+                        "{mode:?}: {text} {:?} {crop:?}",
+                        AUGMENT_NAMES.find_known_id(&text)
+                    );
+                    actual.push(text);
+                }
+                for (text, name) in actual.iter().zip(expected) {
+                    let id = AUGMENT_NAMES
+                        .find_known_id(name)
+                        .expect("expected title in dictionary");
+                    assert_eq!(
+                        AUGMENT_NAMES.find_known_id(text),
+                        Some(id),
+                        "{mode:?}: {text} -> {name}"
+                    );
+                }
+            }
         }
     }
 
